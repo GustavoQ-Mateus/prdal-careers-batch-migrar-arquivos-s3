@@ -1,8 +1,12 @@
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { PrismaClient } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Destino, migrar, Origem, Repositorio } from './migrador';
+import { criarEmissor, instrumentar } from './sinais';
+
+const NO_BATCH = 'batch:migrar-arquivos-s3';
 
 type Env = Record<string, string | undefined>;
 
@@ -83,14 +87,26 @@ async function executar() {
   const simulacao = process.argv.includes('--simular');
   const pasta = process.env.ARQUIVOS_LOCAIS_DIR?.trim() || '/app/storage';
   const prisma = new PrismaClient();
+  const emissor = criarEmissor();
+  const correlacao = process.env.CORRELACAO_ID?.trim() || randomUUID();
+  emissor.emitir({ origem: 'batch', destino: NO_BATCH, tipo: 'interno', status: 'ok' }, correlacao);
+  let status: 'ok' | 'erro' = 'erro';
   try {
-    const relatorio = await migrar(repositorioPrisma(prisma), origemLocal(pasta), destinoS3(), simulacao);
+    const relatorio = await migrar(
+      instrumentar(repositorioPrisma(prisma), emissor, correlacao, { origem: NO_BATCH, destino: 'postgres', tipo: 'interno' }),
+      origemLocal(pasta),
+      instrumentar(destinoS3(), emissor, correlacao, { origem: NO_BATCH, destino: 'armazenamento', tipo: 'http' }),
+      simulacao,
+    );
+    status = relatorio.naoMigrados.length ? 'erro' : 'ok';
     const texto = JSON.stringify(relatorio, null, 2);
     process.stdout.write(`${texto}\n`);
     const arquivo = process.env.RELATORIO_ARQUIVO?.trim();
     if (arquivo) await writeFile(arquivo, texto);
     process.exitCode = relatorio.naoMigrados.length ? 2 : 0;
   } finally {
+    emissor.emitir({ origem: NO_BATCH, destino: 'batch', tipo: 'interno', status }, correlacao);
+    await emissor.encerrar();
     await prisma.$disconnect();
   }
 }
